@@ -435,6 +435,13 @@ generate_reality_keys
 
 # -----------------------
 # 生成 HY2/TUIC 自签证书(仅在需要时)
+get_cert_sha256() {
+    if [ -f /etc/sing-box/certs/fullchain.pem ]; then
+        openssl x509 -noout -fingerprint -sha256 -in /etc/sing-box/certs/fullchain.pem 2>/dev/null \
+            | awk -F= '{print $2}' | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]'
+    fi
+}
+
 generate_cert() {
     if ! $ENABLE_HY2 && ! $ENABLE_TUIC; then
         info "跳过证书生成(未选择 HY2 或 TUIC)"
@@ -449,6 +456,12 @@ generate_cert() {
           -keyout /etc/sing-box/certs/privkey.pem \
           -out /etc/sing-box/certs/fullchain.pem \
           -days 3650 \
+          -subj "/CN=www.bing.com" \
+          -addext "subjectAltName=DNS:www.bing.com" 2>/dev/null || \
+        openssl req -x509 -newkey rsa:2048 -nodes \
+          -keyout /etc/sing-box/certs/privkey.pem \
+          -out /etc/sing-box/certs/fullchain.pem \
+          -days 3650 \
           -subj "/CN=www.bing.com" || {
             err "证书生成失败"
             exit 1
@@ -457,6 +470,14 @@ generate_cert() {
     else
         info "证书已存在"
     fi
+
+    CERT_SHA256=$(get_cert_sha256)
+    if [ -z "$CERT_SHA256" ]; then
+        err "获取证书 SHA256 指纹失败"
+        exit 1
+    fi
+    echo -n "$CERT_SHA256" > /etc/sing-box/certs/cert_sha256
+    info "证书 SHA256 指纹: $CERT_SHA256"
 }
 
 generate_cert
@@ -861,15 +882,16 @@ generate_uris() {
     
     if $ENABLE_HY2; then
         hy2_encoded=$(printf "%s" "$PSK_HY2" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
+        CERT_SHA256="${CERT_SHA256:-$(get_cert_sha256)}"
         echo "=== Hysteria2 (HY2) ==="
-        echo "hy2://${hy2_encoded}@${host}:${PORT_HY2}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${suffix}"
+        echo "hysteria2://${hy2_encoded}@${host}:${PORT_HY2}?sni=www.bing.com&pinSHA256=${CERT_SHA256}#hy2${suffix}"
         echo ""
     fi
 
     if $ENABLE_TUIC; then
         tuic_encoded=$(printf "%s" "$PSK_TUIC" | sed 's/:/%3A/g; s/+/%2B/g; s/\//%2F/g; s/=/%3D/g')
         echo "=== TUIC ==="
-        echo "tuic://${UUID_TUIC}:${tuic_encoded}@${host}:${PORT_TUIC}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${suffix}"
+        echo "tuic://${UUID_TUIC}%3A${tuic_encoded}@${host}:${PORT_TUIC}?sni=www.bing.com&alpn=h3&congestion_control=bbr#tuic${suffix}"
         echo ""
     fi
     
@@ -907,6 +929,7 @@ echo ""
 info "📂 文件位置:"
 echo "   配置: $CONFIG_PATH"
 ($ENABLE_HY2 || $ENABLE_TUIC) && echo "   证书: /etc/sing-box/certs/"
+($ENABLE_HY2 || $ENABLE_TUIC) && [ -n "${CERT_SHA256:-}" ] && echo "   证书 SHA256: $CERT_SHA256"
 echo "   服务: $SERVICE_PATH"
 echo ""
 info "📜 客户端链接:"
@@ -994,6 +1017,16 @@ rand_uuid() { cat /proc/sys/kernel/random/uuid 2>/dev/null || openssl rand -hex 
 # URL 编码
 url_encode() {
     printf "%s" "$1" | sed -e 's/%/%25/g' -e 's/:/%3A/g' -e 's/+/%2B/g' -e 's/\//%2F/g' -e 's/=/%3D/g'
+}
+
+# 获取证书 SHA256 指纹
+get_cert_sha256() {
+    if [ -f /etc/sing-box/certs/fullchain.pem ]; then
+        openssl x509 -noout -fingerprint -sha256 -in /etc/sing-box/certs/fullchain.pem 2>/dev/null \
+            | awk -F= '{print $2}' | tr -d ':[:space:]' | tr '[:lower:]' '[:upper:]'
+    elif [ -f /etc/sing-box/certs/cert_sha256 ]; then
+        tr -d '[:space:]' < /etc/sing-box/certs/cert_sha256
+    fi
 }
 
 # 读取配置
@@ -1103,15 +1136,21 @@ generate_uris() {
     
     if [ "${ENABLE_HY2:-false}" = "true" ]; then
         hy2_encoded=$(url_encode "$HY2_PSK")
+        cert_sha256=$(get_cert_sha256)
         echo "=== Hysteria2 (HY2) ===" >> "$URI_FILE"
-        echo "hy2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}/?sni=www.bing.com&alpn=h3&insecure=1#hy2${node_suffix}" >> "$URI_FILE"
+        if [ -n "$cert_sha256" ]; then
+            echo "hysteria2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}?sni=www.bing.com&pinSHA256=${cert_sha256}#hy2${node_suffix}" >> "$URI_FILE"
+        else
+            warn "未找到证书文件，无法生成 pinSHA256"
+            echo "hysteria2://${hy2_encoded}@${PUBLIC_IP}:${HY2_PORT}?sni=www.bing.com#hy2${node_suffix}" >> "$URI_FILE"
+        fi
         echo "" >> "$URI_FILE"
     fi
     
     if [ "${ENABLE_TUIC:-false}" = "true" ]; then
         tuic_encoded=$(url_encode "$TUIC_PSK")
         echo "=== TUIC ===" >> "$URI_FILE"
-        echo "tuic://${TUIC_UUID}:${tuic_encoded}@${PUBLIC_IP}:${TUIC_PORT}/?congestion_control=bbr&alpn=h3&sni=www.bing.com&insecure=1#tuic${node_suffix}" >> "$URI_FILE"
+        echo "tuic://${TUIC_UUID}%3A${tuic_encoded}@${PUBLIC_IP}:${TUIC_PORT}?sni=www.bing.com&alpn=h3&congestion_control=bbr#tuic${node_suffix}" >> "$URI_FILE"
         echo "" >> "$URI_FILE"
     fi
     
