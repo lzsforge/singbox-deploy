@@ -222,13 +222,178 @@ echo "请输入节点连接 IP 或 DDNS域名(留空默认出口IP):"
 read -r CUSTOM_IP
 CUSTOM_IP="$(echo "$CUSTOM_IP" | tr -d '[:space:]')"
 
+# -----------------------
+# 轻量化 Reality 域名扫描与检测（纯 bash + openssl）
+REALITY_SCAN_DOMAINS=(
+    "addons.mozilla.org"
+    "www.microsoft.com"
+    "learn.microsoft.com"
+    "www.apple.com"
+    "swdist.apple.com"
+    "updates.cdn-apple.com"
+    "itunes.apple.com"
+    "www.icloud.com"
+    "aws.amazon.com"
+    "d1.awsstatic.com"
+    "www.nvidia.com"
+    "download.nvidia.com"
+    "www.amd.com"
+    "www.intel.com"
+    "www.cisco.com"
+    "www.oracle.com"
+    "www.samsung.com"
+    "www.sony.com"
+    "www.debian.org"
+    "dl.google.com"
+)
+
+now_ms() {
+    if [ -r /proc/uptime ]; then
+        awk '{printf "%d", $1 * 1000}' /proc/uptime
+    else
+        echo $(( $(date +%s) * 1000 ))
+    fi
+}
+
+run_with_timeout() {
+    local sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        if timeout 1 true >/dev/null 2>&1; then
+            timeout "$sec" "$@"
+        else
+            timeout -t "$sec" "$@"
+        fi
+    else
+        "$@"
+    fi
+}
+
+# 探测单个域名，输出格式: status|ms|domain|tls13|h2|x25519|cert
+# status: 0=完美支持(推荐), 1=部分支持, 2=不支持/超时
+probe_reality_domain() {
+    local domain="$1"
+    local start_ms end_ms elapsed out
+    local tls13="NO" h2="NO" x25519="NO" cert="ERR" status=2
+
+    start_ms=$(now_ms)
+    out=$(run_with_timeout 3 openssl s_client -connect "${domain}:443" -servername "$domain" -tls1_3 -alpn h2 </dev/null 2>&1 || true)
+    end_ms=$(now_ms)
+    elapsed=$((end_ms - start_ms))
+    [ "$elapsed" -lt 1 ] && elapsed=1
+
+    if grep -qiE "TLSv1\.3" <<< "$out"; then tls13="YES"; fi
+    if grep -qiE "ALPN protocol: h2" <<< "$out"; then h2="YES"; fi
+    if grep -qiE "X25519" <<< "$out"; then x25519="YES"; fi
+    if grep -qiE "Verify return code: 0 \(ok\)" <<< "$out"; then cert="OK"; fi
+
+    if [ "$tls13" = "YES" ] && [ "$h2" = "YES" ] && [ "$x25519" = "YES" ] && [ "$cert" = "OK" ]; then
+        status=0
+    elif [ "$tls13" = "YES" ] && [ "$h2" = "YES" ]; then
+        status=1
+    else
+        status=2
+    fi
+
+    printf "%d|%d|%s|%s|%s|%s|%s\n" "$status" "$elapsed" "$domain" "$tls13" "$h2" "$x25519" "$cert"
+}
+
+# 并发扫描域名列表，将推荐结果写入全局数组 REALITY_SCAN_PASSED
+scan_reality_domains() {
+    local domains=("$@")
+    local tmpdir
+    tmpdir=$(mktemp -d /tmp/reality_scan.XXXXXX)
+    local idx=0
+
+    info "正在并发检测 ${#domains[@]} 个域名 (TLS1.3 / H2 / X25519 / 证书 / 延迟)..."
+    for d in "${domains[@]}"; do
+        idx=$((idx + 1))
+        (
+            probe_reality_domain "$d" > "${tmpdir}/${idx}.res"
+        ) &
+        while [ "$(jobs -rp | wc -l)" -ge 8 ]; do
+            sleep 0.1
+        done
+    done
+    wait
+
+    local sorted
+    sorted=$(cat "${tmpdir}"/*.res 2>/dev/null | sort -t'|' -k1,1n -k2,2n || true)
+    rm -rf "$tmpdir"
+
+    REALITY_SCAN_PASSED=()
+    echo ""
+    printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s %s\n" "编号" "域名" "延迟(ms)" "TLS1.3" "H2" "X25519" "证书" "状态"
+    echo "--------------------------------------------------------------------------------"
+
+    local n=0
+    while IFS='|' read -r st ms dom t13 h2 x25 cert; do
+        [ -z "${dom:-}" ] && continue
+        if [ "$st" -eq 0 ]; then
+            n=$((n + 1))
+            REALITY_SCAN_PASSED+=("$dom")
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;32m[推荐]\033[0m\n" "$n" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        elif [ "$st" -eq 1 ]; then
+            n=$((n + 1))
+            REALITY_SCAN_PASSED+=("$dom")
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;33m[可用]\033[0m\n" "$n" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        else
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;31m[不支持]\033[0m\n" "-" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        fi
+    done <<< "$sorted"
+    echo ""
+}
+
 # 如果用户选择了 Reality 协议，询问 server_name(SNI)
 REALITY_SNI=""
 if $ENABLE_REALITY || $ENABLE_ANYTLS; then
-    echo ""
-    echo "请输入 Reality 的 SNI(留空默认 addons.mozilla.org):"
-    read -r REALITY_SNI
-    REALITY_SNI="$(echo "${REALITY_SNI:-addons.mozilla.org}" | tr -d '[:space:]')"
+    while true; do
+        echo ""
+        echo "请输入 Reality 的 SNI:"
+        echo "  - 直接回车 : 使用默认 addons.mozilla.org"
+        echo "  - 输入 scan: 自动扫描优选当前网络最快的 Reality 域名"
+        echo "  - 输入域名 : 自定义域名并自动检测 Reality 支持性"
+        read -r sni_input
+        sni_input="$(echo "${sni_input:-}" | tr -d '[:space:]')"
+
+        if [ -z "$sni_input" ]; then
+            REALITY_SNI="addons.mozilla.org"
+            info "使用默认 Reality SNI: $REALITY_SNI"
+            break
+        elif [[ "$sni_input" =~ ^([Ss][Cc][Aa][Nn]|[Ss])$ ]]; then
+            scan_reality_domains "${REALITY_SCAN_DOMAINS[@]}"
+            if [ "${#REALITY_SCAN_PASSED[@]}" -eq 0 ]; then
+                warn "未扫描到可用域名，将回退使用默认 addons.mozilla.org"
+                REALITY_SNI="addons.mozilla.org"
+                break
+            fi
+            read -p "请选择编号 (直接回车选最快 #1 ${REALITY_SCAN_PASSED[0]}): " pick_idx
+            pick_idx="$(echo "${pick_idx:-1}" | tr -d '[:space:]')"
+            if [[ "$pick_idx" =~ ^[0-9]+$ ]] && [ "$pick_idx" -ge 1 ] && [ "$pick_idx" -le "${#REALITY_SCAN_PASSED[@]}" ]; then
+                REALITY_SNI="${REALITY_SCAN_PASSED[$((pick_idx - 1))]}"
+                info "已选择 Reality SNI: $REALITY_SNI"
+                break
+            else
+                warn "无效编号，使用最快域名: ${REALITY_SCAN_PASSED[0]}"
+                REALITY_SNI="${REALITY_SCAN_PASSED[0]}"
+                break
+            fi
+        else
+            scan_reality_domains "$sni_input"
+            if [ "${#REALITY_SCAN_PASSED[@]}" -gt 0 ]; then
+                REALITY_SNI="$sni_input"
+                info "域名检测通过，已选择 Reality SNI: $REALITY_SNI"
+                break
+            else
+                warn "域名 $sni_input 未通过 Reality 检测 (需支持 TLS 1.3 + H2 + X25519)"
+                read -p "仍强制使用该域名? (y=强制使用 / 回车重新选择): " force_sni
+                if [[ "$force_sni" =~ ^[Yy]$ ]]; then
+                    REALITY_SNI="$sni_input"
+                    break
+                fi
+            fi
+        fi
+    done
 else
     # 也设默认，方便后续统一处理（若未选 reality，也写入缓存以便 sb 读取）
     REALITY_SNI="addons.mozilla.org"
@@ -1078,6 +1243,13 @@ if [ "${ENABLE_REALITY:-false}" = "true" ] || [ "${ENABLE_ANYTLS:-false}" = "tru
         | .tls.reality.short_id[0] // empty
     ' "$CONFIG_PATH" | head -n1)
 
+    REALITY_SNI_CFG=$(jq -r '
+        .inbounds[]
+        | select(.tls.reality.enabled == true)
+        | .tls.server_name // empty
+    ' "$CONFIG_PATH" | head -n1)
+    [ -n "$REALITY_SNI_CFG" ] && REALITY_SNI="$REALITY_SNI_CFG"
+
     [ -f /etc/sing-box/.reality_pub ] && REALITY_PUB=$(cat /etc/sing-box/.reality_pub)
 fi
 
@@ -1613,6 +1785,208 @@ RELAY_EOF
     info "复制执行完成后，即可在线路机完成 sing-box 中转节点部署。"
 }
 
+# 轻量化 Reality 域名扫描与检测（纯 bash + openssl）
+REALITY_SCAN_DOMAINS=(
+    "addons.mozilla.org"
+    "www.microsoft.com"
+    "learn.microsoft.com"
+    "www.apple.com"
+    "swdist.apple.com"
+    "updates.cdn-apple.com"
+    "itunes.apple.com"
+    "www.icloud.com"
+    "aws.amazon.com"
+    "d1.awsstatic.com"
+    "www.nvidia.com"
+    "download.nvidia.com"
+    "www.amd.com"
+    "www.intel.com"
+    "www.cisco.com"
+    "www.oracle.com"
+    "www.samsung.com"
+    "www.sony.com"
+    "www.debian.org"
+    "dl.google.com"
+)
+
+now_ms() {
+    if [ -r /proc/uptime ]; then
+        awk '{printf "%d", $1 * 1000}' /proc/uptime
+    else
+        echo $(( $(date +%s) * 1000 ))
+    fi
+}
+
+run_with_timeout() {
+    local sec="$1"
+    shift
+    if command -v timeout >/dev/null 2>&1; then
+        if timeout 1 true >/dev/null 2>&1; then
+            timeout "$sec" "$@"
+        else
+            timeout -t "$sec" "$@"
+        fi
+    else
+        "$@"
+    fi
+}
+
+probe_reality_domain() {
+    local domain="$1"
+    local start_ms end_ms elapsed out
+    local tls13="NO" h2="NO" x25519="NO" cert="ERR" status=2
+
+    start_ms=$(now_ms)
+    out=$(run_with_timeout 3 openssl s_client -connect "${domain}:443" -servername "$domain" -tls1_3 -alpn h2 </dev/null 2>&1 || true)
+    end_ms=$(now_ms)
+    elapsed=$((end_ms - start_ms))
+    [ "$elapsed" -lt 1 ] && elapsed=1
+
+    if grep -qiE "TLSv1\.3" <<< "$out"; then tls13="YES"; fi
+    if grep -qiE "ALPN protocol: h2" <<< "$out"; then h2="YES"; fi
+    if grep -qiE "X25519" <<< "$out"; then x25519="YES"; fi
+    if grep -qiE "Verify return code: 0 \(ok\)" <<< "$out"; then cert="OK"; fi
+
+    if [ "$tls13" = "YES" ] && [ "$h2" = "YES" ] && [ "$x25519" = "YES" ] && [ "$cert" = "OK" ]; then
+        status=0
+    elif [ "$tls13" = "YES" ] && [ "$h2" = "YES" ]; then
+        status=1
+    else
+        status=2
+    fi
+
+    printf "%d|%d|%s|%s|%s|%s|%s\n" "$status" "$elapsed" "$domain" "$tls13" "$h2" "$x25519" "$cert"
+}
+
+scan_reality_domains() {
+    local domains=("$@")
+    local tmpdir
+    tmpdir=$(mktemp -d /tmp/reality_scan.XXXXXX)
+    local idx=0
+
+    info "正在并发检测 ${#domains[@]} 个域名 (TLS1.3 / H2 / X25519 / 证书 / 延迟)..."
+    for d in "${domains[@]}"; do
+        idx=$((idx + 1))
+        (
+            probe_reality_domain "$d" > "${tmpdir}/${idx}.res"
+        ) &
+        while [ "$(jobs -rp | wc -l)" -ge 8 ]; do
+            sleep 0.1
+        done
+    done
+    wait
+
+    local sorted
+    sorted=$(cat "${tmpdir}"/*.res 2>/dev/null | sort -t'|' -k1,1n -k2,2n || true)
+    rm -rf "$tmpdir"
+
+    REALITY_SCAN_PASSED=()
+    echo ""
+    printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s %s\n" "编号" "域名" "延迟(ms)" "TLS1.3" "H2" "X25519" "证书" "状态"
+    echo "--------------------------------------------------------------------------------"
+
+    local n=0
+    while IFS='|' read -r st ms dom t13 h2 x25 cert; do
+        [ -z "${dom:-}" ] && continue
+        if [ "$st" -eq 0 ]; then
+            n=$((n + 1))
+            REALITY_SCAN_PASSED+=("$dom")
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;32m[推荐]\033[0m\n" "$n" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        elif [ "$st" -eq 1 ]; then
+            n=$((n + 1))
+            REALITY_SCAN_PASSED+=("$dom")
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;33m[可用]\033[0m\n" "$n" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        else
+            printf "%-4s %-26s %-9s %-7s %-4s %-7s %-5s \033[1;31m[不支持]\033[0m\n" "-" "$dom" "${ms}ms" "$t13" "$h2" "$x25" "$cert"
+        fi
+    done <<< "$sorted"
+    echo ""
+}
+
+apply_reality_sni() {
+    local new_sni="$1"
+    [ -z "$new_sni" ] && return 1
+
+    info "正在将 Reality SNI 切换为: $new_sni"
+    cp "$CONFIG_PATH" "${CONFIG_PATH}.bak"
+
+    jq --arg sni "$new_sni" '
+    .inbounds |= map(
+        if .tls.reality.enabled == true then
+            .tls.server_name = $sni | .tls.reality.handshake.server = $sni
+        else . end
+    )
+    ' "$CONFIG_PATH" > "${CONFIG_PATH}.tmp" && mv "${CONFIG_PATH}.tmp" "$CONFIG_PATH"
+
+    if [ -f "$CACHE_FILE" ]; then
+        if grep -q '^REALITY_SNI=' "$CACHE_FILE"; then
+            sed -i "s|^REALITY_SNI=.*|REALITY_SNI=$new_sni|" "$CACHE_FILE"
+        else
+            echo "REALITY_SNI=$new_sni" >> "$CACHE_FILE"
+        fi
+    fi
+
+    if command -v sing-box >/dev/null 2>&1 && ! sing-box check -c "$CONFIG_PATH" >/dev/null 2>&1; then
+        err "配置校验失败，正在回滚配置..."
+        mv "${CONFIG_PATH}.bak" "$CONFIG_PATH"
+        return 1
+    fi
+
+    service_restart || warn "重启服务失败"
+    sleep 1
+    generate_uris || warn "生成 URI 失败"
+    info "✅ Reality SNI 已更新为: $new_sni"
+    echo ""
+    cat /etc/sing-box/uris.txt
+}
+
+action_reality_scan() {
+    read_config 2>/dev/null || true
+    echo ""
+    echo "=== Reality 域名扫描与检测 ==="
+    echo "当前 Reality SNI: ${REALITY_SNI:-addons.mozilla.org}"
+    echo "1) 自动扫描内置推荐域名 (按延迟排序)"
+    echo "2) 检测自定义域名 (支持多个域名，空格分隔)"
+    echo "0) 返回主菜单"
+    read -p "请选择: " scan_opt
+
+    case "$scan_opt" in
+        1)
+            scan_reality_domains "${REALITY_SCAN_DOMAINS[@]}"
+            ;;
+        2)
+            read -p "请输入要检测的域名(多个用空格分隔): " custom_domains
+            custom_domains=$(echo "${custom_domains:-}" | xargs 2>/dev/null || echo "${custom_domains:-}")
+            if [ -z "$custom_domains" ]; then
+                warn "未输入域名"
+                return 0
+            fi
+            # shellcheck disable=SC2206
+            local dom_arr=($custom_domains)
+            scan_reality_domains "${dom_arr[@]}"
+            ;;
+        0|"")
+            return 0
+            ;;
+        *)
+            warn "无效选项"
+            return 0
+            ;;
+    esac
+
+    if [ "${ENABLE_REALITY:-false}" = "true" ] || [ "${ENABLE_ANYTLS:-false}" = "true" ]; then
+        if [ "${#REALITY_SCAN_PASSED[@]}" -gt 0 ]; then
+            read -p "输入编号一键切换为当前 Reality SNI (直接回车跳过): " pick
+            pick="$(echo "${pick:-}" | tr -d '[:space:]')"
+            if [[ "$pick" =~ ^[0-9]+$ ]] && [ "$pick" -ge 1 ] && [ "$pick" -le "${#REALITY_SCAN_PASSED[@]}" ]; then
+                apply_reality_sni "${REALITY_SCAN_PASSED[$((pick - 1))]}"
+            elif [ -n "$pick" ]; then
+                warn "无效编号，未修改 SNI"
+            fi
+        fi
+    fi
+}
+
 # 动态生成菜单
 show_menu() {
     read_config 2>/dev/null || true
@@ -1662,6 +2036,10 @@ MENU
     fi
 
     # 固定功能选项
+    MENU_MAP[$option]="reality_scan"
+    echo "$option) Reality 域名扫描与检测"
+    option=$((option + 1))
+
     MENU_MAP[$option]="start"
     echo "$option) 启动服务"
     option=$((option + 1))
@@ -1719,6 +2097,7 @@ while true; do
                 reset_tuic) action_reset_tuic ;;
                 reset_reality) action_reset_reality ;;
                 reset_anytls) action_reset_anytls ;;
+                reality_scan) action_reality_scan ;;
                 start) service_start && info "已启动" ;;
                 stop) service_stop && info "已停止" ;;
                 restart) service_restart && info "已重启" ;;
